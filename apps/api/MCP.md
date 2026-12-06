@@ -15,9 +15,9 @@ writes only MCP messages to stdout.
 | `get_collector_health` | MCP status, authenticated API and DB readiness, worker version and last check-in |
 | `start_collection` | `platform`, `query`, optional `limit`, `extract_contacts`, `enrichment_limit`, `deadline_seconds`, `owner`, `request_id`. Returns a job ID promptly |
 | `get_collection_status` | `job_id`. Returns phase, timestamps, result counters, errors and enrichment counts |
-| `get_collection_results` | `job_id` with optional `cursor`, `limit`, `query`. Returns `data` and `next_cursor` |
+| `get_collection_results` | `job_id` with optional `cursor`, `limit`, `query`, `detail`. Returns `data` and `next_cursor`; each lead is brief (id, name, address, city, website, `phones`, `emails`, rating) unless `detail: "full"`, which adds every field and its source evidence |
 | `cancel_collection` | `job_id`. Stops assignment and enrichment as soon as the worker and services reconcile |
-| `search_leads` | Optional `cursor`, `limit`, `query`. Returns normalized persisted lead pages |
+| `search_leads` | Optional `cursor`, `limit`, `query`, `detail`. Returns persisted lead pages, brief unless `detail: "full"` |
 | `export_leads` | `job_id`, `format` (`csv` or `json`). Returns path, SHA-256 and record count |
 | `extract_website_contacts` | `urls`, up to 10 per MCP call. Returns exact source pages and outcomes |
 | `list_jobs` | Up to 50 recent jobs |

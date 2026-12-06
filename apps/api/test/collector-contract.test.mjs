@@ -118,6 +118,7 @@ test('stdio MCP interoperates with Nest, durable SQLite and fixture extension', 
   assert.equal((await call('get_collector_health')).worker.status, 'ready');
   const listing = i => ({
     title: `Müller business ${i}`, place_id: `fixture-${i}`, maps_url: `https://www.google.com/maps?cid=${i}`,
+    phone: `+1201555000${i}`,
   });
   const shipment = { workerId: 'fixture', attempt: 1, data: [listing(1), listing(2)] };
   assert.equal((await http(`jobs/${job_id}/results`, { method: 'POST', role: worker, body: shipment })).status, 200);
@@ -128,6 +129,12 @@ test('stdio MCP interoperates with Nest, durable SQLite and fixture extension', 
   assert.equal(page2.data[0].name, 'Müller business 2');
   assert.equal(page2.next_cursor, null);
   assert.equal((await call('search_leads', { query: 'MÜLLER' })).data.length, 2);
+  // Brief by default: the phones a lead list needs, without the source evidence.
+  assert.deepEqual(page1.data[0].phones, ['+12015550001']);
+  assert.equal(page1.data[0].sources, undefined);
+  const full = await call('get_collection_results', { job_id, limit: 1, detail: 'full' });
+  assert.ok(Array.isArray(full.data[0].sources));
+  assert.equal((await call('search_leads', { query: 'MÜLLER', detail: 'full' })).data[0].sources.length > 0, true);
   const artifact = await call('export_leads', { job_id, format: 'json' });
   assert.equal(JSON.parse(await readFile(artifact.path, 'utf8')).record_count, 2);
   const invalidExport = await call('export_leads', { job_id, format: '../csv' });

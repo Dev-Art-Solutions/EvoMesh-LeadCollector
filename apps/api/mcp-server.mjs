@@ -100,6 +100,29 @@ const pager = {
   limit: z.number().int().min(1).max(50).optional(),
   query: z.string().max(150).optional(),
 };
+const detail = {
+  detail: z.enum(['brief', 'full']).optional()
+    .describe('brief (default): one short record per lead with its phones and emails; full: every field and its source evidence'),
+};
+
+// A full lead is ~2.8 KB (every field again under `sources`, opening hours,
+// review URLs), so a small model's 4 KB tool-result budget held one lead and
+// a page of ten arrived cut: the agent reported "phones truncated" for leads
+// whose phone was in the data. The brief record is what a lead list needs.
+function brief(lead) {
+  const values = type => [...new Set((lead.contacts ?? [])
+    .filter(contact => contact.type === type).map(contact => contact.normalized ?? contact.value))];
+  return {
+    id: lead.id, name: lead.name, address: lead.address, city: lead.city, region: lead.region,
+    country_code: lead.country_code, website_url: lead.website_url ?? null,
+    phones: values('phone'), emails: values('email'), socials: values('social').length,
+    rating: lead.rating ?? null, review_count: lead.review_count ?? null,
+    categories: lead.categories, listing_url: lead.listing_url,
+  };
+}
+const shaped = (page, mode) => (mode === 'full' || !Array.isArray(page?.data)
+  ? page : { ...page, data: page.data.map(brief) });
+
 const params = args => new URLSearchParams(Object.entries(args)
   .filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])).toString();
 
@@ -126,14 +149,16 @@ register('start_collection', 'Queue a bounded map collection and return immediat
 register('get_collection_status', 'Read progress, deadlines, result counts, and enrichment outcomes for a job.', jobId,
   ({ job_id }, signal) => api(`jobs/${job_id}`, { signal }));
 
-register('get_collection_results', 'Read a page of normalized results and their source evidence. Use next_cursor for the next page.',
-  { ...jobId, ...pager }, ({ job_id, ...page }, signal) => api(`jobs/${job_id}/results?${params(page)}`, { signal }));
+register('get_collection_results', 'Read a page of a job\'s leads (name, address, phones, emails, website). Use next_cursor for the next page; detail "full" adds source evidence.',
+  { ...jobId, ...pager, ...detail }, async ({ job_id, detail: mode, ...page }, signal) =>
+    shaped(await api(`jobs/${job_id}/results?${params(page)}`, { signal }), mode));
 
 register('cancel_collection', 'Cancel queued or running work and preserve any committed results.', jobId,
   ({ job_id }, signal) => api(`jobs/${job_id}/cancel`, { method: 'POST', signal }));
 
-register('search_leads', 'Search persisted leads by business name, domain, address, city, or category.', pager,
-  (page, signal) => api(`leads?${params(page)}`, { signal }));
+register('search_leads', 'Search persisted leads by business name, domain, address, city, or category. Each lead comes with its phones and emails; detail "full" adds source evidence.',
+  { ...pager, ...detail }, async ({ detail: mode, ...page }, signal) =>
+    shaped(await api(`leads?${params(page)}`, { signal }), mode));
 
 register('export_leads', 'Write CSV or JSON for a finished job inside the configured export directory.',
   { ...jobId, format: z.enum(['csv', 'json']) },
