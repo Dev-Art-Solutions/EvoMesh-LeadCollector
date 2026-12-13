@@ -10,6 +10,7 @@ import {
   chunkBySize,
   enqueueFinishedJobs,
   envelope,
+  existingKeys,
   flatRecord,
   outboxCounts,
   syncOnce,
@@ -42,6 +43,7 @@ const settings = () =>
     LEADCOLLECTOR_DC_COLLECTION_CONTACT: 'contacts',
     LEADCOLLECTOR_DC_COLLECTION_OBSERVATION: 'obs',
     LEADCOLLECTOR_DC_COLLECTION_RUN: 'runs',
+    LEADCOLLECTOR_DC_SKIP_EXISTING: '0',
   })!;
 
 function finishedJob() {
@@ -191,6 +193,46 @@ test('plain batch stops the round on 429 and keeps every event', async () => {
   const counts = outboxCounts(db);
   expect(counts.retry).toBeGreaterThan(0);
   expect((counts.retry ?? 0) + (counts.pending ?? 0)).toBe(queued);
+});
+
+test('a business the collector already holds is not sent again', async () => {
+  finishedJob();
+  enqueueFinishedJobs(db);
+  const held = 'business:google_maps:place-1';
+  const calls: { url: string; body: any }[] = [];
+  const fetchImpl = async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    calls.push({ url, body });
+    if (url.endsWith('/records/exists')) {
+      const existing = (body.values as string[]).filter((key) => key === held);
+      return new Response(JSON.stringify({ key: body.key, existing }), { status: 200 });
+    }
+    const items = body.items.map((_: unknown, index: number) => ({ index, status: 'created' }));
+    return new Response(JSON.stringify({ items }), { status: 201 });
+  };
+  const report = await syncOnce(db, { ...settings(), plainBatch: true, skipExisting: true }, fetchImpl);
+  const asked = calls.find((call) => call.url === 'https://dc.test/api/v1/collections/biz/records/exists')!;
+  expect(asked.body).toEqual({ key: 'dc_event.source_key', values: [held, 'business:google_maps:place-2'] });
+  const sent = calls.find((call) => call.url.endsWith('/biz/records/batch'))!.body.items;
+  expect(sent.map((item: any) => item.dc_event.source_key)).toEqual(['business:google_maps:place-2']);
+  expect(report.existing).toBe(1);
+  expect(outboxCounts(db)).toEqual({ acknowledged: report.acknowledged + 1 });
+});
+
+test('a collector that cannot answer is not asked again for an hour, and the batch still goes', async () => {
+  const s = { ...settings(), url: 'https://old.test/api/v1', skipExisting: true };
+  let asked = 0;
+  const old = async () => {
+    asked++;
+    return new Response('not found', { status: 404 });
+  };
+  expect(await existingKeys(s, 'biz', ['k'], old, 1000)).toBeNull();
+  expect(await existingKeys(s, 'biz', ['k'], old, 2000)).toBeNull();
+  expect(asked).toBe(1);
+  expect(await existingKeys(s, 'biz', ['k'], old, 1000 + 3_600_001)).toBeNull();
+  expect(asked).toBe(2);
+  const busy = async () => new Response('', { status: 429 });
+  expect(await existingKeys({ ...s, url: 'https://busy.test' }, 'biz', ['k'], busy)).toBe('busy');
 });
 
 test('an entity is queued once however many jobs see it', () => {

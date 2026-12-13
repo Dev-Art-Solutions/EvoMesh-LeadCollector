@@ -24,6 +24,9 @@ export interface DcSettings {
   collections: Record<string, string>;
   upsertBatch: boolean;
   plainBatch: boolean;
+  /** Ask the collector which source keys it already holds before a batch,
+   * and leave those out (POST /records/exists). */
+  skipExisting: boolean;
   batchSize: number;
   maxAttempts: number;
   minBackoffMs: number;
@@ -61,6 +64,7 @@ export function dcSettings(
     // per-key write limit (30 a minute by default) counts as one write. It
     // inserts unconditionally, so a lost response can leave a duplicate.
     plainBatch: env.LEADCOLLECTOR_DC_PLAIN_BATCH === '1',
+    skipExisting: env.LEADCOLLECTOR_DC_SKIP_EXISTING !== '0',
     batchSize: Math.min(500, Math.max(1, Number(env.LEADCOLLECTOR_DC_BATCH_SIZE) || 50)),
     maxAttempts: 12,
     minBackoffMs: 5_000,
@@ -359,6 +363,8 @@ export function chunkBySize<T extends Record<string, any>>(rows: T[], maxCount: 
 
 export interface SyncReport {
   acknowledged: number;
+  /** Left out: the collector already held them. */
+  existing: number;
   retried: number;
   dead: number;
   unroutable: number;
@@ -366,6 +372,46 @@ export interface SyncReport {
 }
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
+
+/** A collector that cannot answer the exists question (an older release, or
+ * one whose lookup times out) is not asked again for this long. */
+const EXISTS_RETRY_MS = 3_600_000;
+const existsUnavailable = new Map<string, number>();
+
+/** The source keys of `keys` that the collection already holds; null when
+ * the collector could not say, and the batch then goes as before. 'busy'
+ * when it is out of budget (429): the caller ends the round. */
+export async function existingKeys(
+  settings: DcSettings,
+  collection: string,
+  keys: string[],
+  fetchImpl: Fetch,
+  now = Date.now(),
+): Promise<Set<string> | null | 'busy'> {
+  const url = `${settings.url}/collections/${collection}/records/exists`;
+  if (!settings.skipExisting || !keys.length || (existsUnavailable.get(url) ?? 0) > now) return null;
+  const off = () => {
+    existsUnavailable.set(url, now + EXISTS_RETRY_MS);
+    return null;
+  };
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': settings.apiKey },
+      body: JSON.stringify({ key: 'dc_event.source_key', values: keys }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    return null;
+  }
+  if (response.status === 429) return 'busy';
+  if (response.status !== 200) return off();
+  const body = (await response.json().catch(() => null)) as { existing?: unknown } | null;
+  if (!Array.isArray(body?.existing)) return off();
+  return new Set(body.existing.filter((key): key is string => typeof key === 'string'));
+}
 
 /** Deliver what is due. Same semantics as EvoMesh's outbox: 2xx acks, 429
  * and 5xx retry with backoff (Retry-After honoured), 401/403 keep the event
@@ -378,6 +424,7 @@ export async function syncOnce(
 ): Promise<SyncReport> {
   const report: SyncReport = {
     acknowledged: 0,
+    existing: 0,
     retried: 0,
     dead: 0,
     unroutable: 0,
@@ -440,7 +487,24 @@ export async function syncOnce(
     for (const [collection, all] of groups) {
       const chunks = chunkBySize(all, settings.batchSize, MAX_BATCH_BYTES);
       for (let c = 0; c < chunks.length; c++) {
-        const chunk = chunks[c];
+        const known = await existingKeys(
+          settings,
+          collection,
+          [...new Set(chunks[c].map((row) => String(row.source_key)))].slice(0, 500),
+          fetchImpl,
+          now,
+        );
+        if (known === 'busy') {
+          for (const row of chunks.slice(c).flat()) retry(row, 'HTTP 429 (exists)');
+          return report;
+        }
+        const chunk = known ? chunks[c].filter((row) => !known.has(String(row.source_key))) : chunks[c];
+        for (const row of known ? chunks[c] : []) {
+          if (!known!.has(String(row.source_key))) continue;
+          update(row.event_id, 'acknowledged', Number(row.attempts), 0, 'already in the Data Collector');
+          report.existing++;
+        }
+        if (!chunk.length) continue;
         let response: Response;
         try {
           response = await fetchImpl(`${settings.url}/collections/${collection}/records/batch`, {
