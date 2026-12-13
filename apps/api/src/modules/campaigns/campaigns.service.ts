@@ -1,3 +1,4 @@
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
@@ -31,6 +32,7 @@ export class CampaignsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger('Campaigns');
   private readonly maxInFlight = setting('LEADCOLLECTOR_CAMPAIGN_INFLIGHT', 8, 1, 32);
   private readonly maxTries = setting('LEADCOLLECTOR_CAMPAIGN_TRIES', 2, 1, 5);
+  private readonly maxFailures = setting('LEADCOLLECTOR_CAMPAIGN_MAX_FAILURES', 10, 2, 1000);
   private db!: DatabaseSync;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
@@ -53,10 +55,14 @@ export class CampaignsService implements OnModuleInit, OnModuleDestroy {
     if (this.running) return;
     this.running = true;
     try {
-      const reason = settleActive(this.db, this.maxTries);
+      const reason = settleActive(this.db, this.maxTries, Date.now(), this.maxFailures);
       if (reason && !hold(this.db)) {
         setHold(this.db, reason);
         this.logger.warn(`holding every campaign: ${reason}`);
+        this.notice(
+          `LeadCollector paused every campaign: ${reason}. No search is lost. ` +
+            'Look at the map in the EvoMesh Chrome, then ask an agent to resume the collector.',
+        );
       }
       if (hold(this.db) || browserBusy(this.db) || inFlight(this.db) >= this.maxInFlight) return;
       if (this.jobs.health().worker.status !== 'ready') return;
@@ -78,6 +84,21 @@ export class CampaignsService implements OnModuleInit, OnModuleDestroy {
       this.logger.error(`campaign round failed: ${(error as Error).message}`);
     } finally {
       this.running = false;
+    }
+  }
+
+  /** Tell the human: EvoMesh announces every .txt that appears in its notice
+   * directory. Written aside and renamed, so it is never read half done. */
+  private notice(text: string) {
+    const directory = process.env.LEADCOLLECTOR_NOTICE_DIR;
+    if (!directory) return;
+    try {
+      mkdirSync(directory, { recursive: true });
+      const file = join(directory, `leadcollector-${Date.now()}`);
+      writeFileSync(`${file}.tmp`, text, 'utf8');
+      renameSync(`${file}.tmp`, `${file}.txt`);
+    } catch (error) {
+      this.logger.error(`could not write the notice: ${(error as Error).message}`);
     }
   }
 

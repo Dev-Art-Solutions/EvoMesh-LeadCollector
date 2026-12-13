@@ -235,8 +235,8 @@ register('set_campaign_priority', 'Change a task\'s priority (higher runs first,
   ({ campaign_id, priority }, signal) => api(`campaigns/${campaign_id}/priority`, { body: { priority }, signal }));
 
 register('resume_collector',
-  'Clear the collector-wide hold after the human has handled Google\'s consent page or CAPTCHA in the EvoMesh '
-  + 'Chrome. Never call this unless the human said they did it.', {},
+  'Clear the collector-wide hold after the human has handled its reason: Google\'s consent page or CAPTCHA in the '
+  + 'EvoMesh Chrome, or many searches failing in a row. Never call this unless the human asked for it.', {},
   (_, signal) => api('collector/resume', { method: 'POST', signal }));
 
 register('retry_job', 'Run a finished, failed or cancelled single search again as a new job.', jobId,

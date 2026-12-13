@@ -249,9 +249,9 @@ export function setPriority(db: DatabaseSync, id: string, priority: number, now 
 
 // -- the collector-wide hold ------------------------------------------------
 
-/** Set when the map provider asked for a human (consent, CAPTCHA): every
- * later search would hit the same wall, so nothing starts until a person
- * clears it in the browser and resumes the collector. */
+/** Set when the map provider asked for a human (consent, CAPTCHA), or when
+ * many searches in a row failed: every later search would hit the same wall,
+ * so nothing starts until a person has looked and resumes the collector. */
 export function hold(db: DatabaseSync): { reason: string; since: number } | null {
   const row = db.prepare("SELECT value, updated_at FROM collector_state WHERE key='hold'").get() as Row | undefined;
   return row ? { reason: String(row.value), since: Number(row.updated_at) } : null;
@@ -266,11 +266,37 @@ export function setHold(db: DatabaseSync, reason: string | null, now = Date.now(
     ).run(reason, now);
 }
 
+// -- failures in a row --------------------------------------------------------
+
+type Streak = { campaignId: string; position: number }[];
+
+function failureStreak(db: DatabaseSync): Streak {
+  const row = db.prepare("SELECT value FROM collector_state WHERE key='failure_streak'").get() as Row | undefined;
+  return row ? (JSON.parse(String(row.value)) as Streak) : [];
+}
+
+function saveStreak(db: DatabaseSync, streak: Streak, now: number) {
+  if (!streak.length) db.prepare("DELETE FROM collector_state WHERE key='failure_streak'").run();
+  else
+    db.prepare(
+      `INSERT INTO collector_state(key, value, updated_at) VALUES ('failure_streak', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+    ).run(JSON.stringify(streak), now);
+}
+
 // -- scheduling ----------------------------------------------------------------
 
 /** Settle every active item whose job reached an end state. Returns a hold
- * reason when the provider asked for a human. */
-export function settleActive(db: DatabaseSync, maxTries: number, now = Date.now()): string | null {
+ * reason when the provider asked for a human, or when `maxFailures` searches
+ * in a row brought nothing back. Those searches go back to pending: the wall
+ * was not theirs. (2026-12-07: Google changed its request format, and with no
+ * such limit 6,400 searches were marked failed in five days, unnoticed.) */
+export function settleActive(
+  db: DatabaseSync,
+  maxTries: number,
+  now = Date.now(),
+  maxFailures = 10,
+): string | null {
   let holdReason: string | null = null;
   const rows = db
     .prepare(
@@ -278,13 +304,15 @@ export function settleActive(db: DatabaseSync, maxTries: number, now = Date.now(
               j.id AS jid, j.status, j.error_code, j.result_count
          FROM campaign_items i JOIN campaigns c ON c.id = i.campaign_id
          LEFT JOIN jobs j ON j.id = i.job_id
-        WHERE i.status='active'`,
+        WHERE i.status='active' ORDER BY j.completed_at`,
     )
     .all() as Row[];
   const set = db.prepare(
     'UPDATE campaign_items SET status=?, attempts=?, results=?, updated_at=? WHERE campaign_id=? AND position=?',
   );
   transaction(db, () => {
+    const before = failureStreak(db);
+    let streak = before;
     for (const r of rows) {
       const key = [r.campaign_id, r.position] as const;
       if (!r.jid) {
@@ -295,16 +323,28 @@ export function settleActive(db: DatabaseSync, maxTries: number, now = Date.now(
       const results = Number(r.result_count ?? 0);
       if (r.status === 'done' || (r.status === 'error' && results > 0)) {
         set.run('done', r.attempts, results, now, ...key);
+        streak = [];
       } else if (r.status === 'error' && r.error_code === 'human_required') {
         set.run('pending', r.attempts, 0, now, ...key);
         holdReason = `human_required on "${r.query}"`;
       } else if (r.status === 'error') {
         const attempts = Number(r.attempts) + 1;
         set.run(attempts < maxTries ? 'pending' : 'failed', attempts, 0, now, ...key);
+        streak = [...streak, { campaignId: String(r.campaign_id), position: Number(r.position) }];
+        if (streak.length >= maxFailures) {
+          const again = db.prepare(
+            `UPDATE campaign_items SET status='pending', attempts=0, updated_at=?
+              WHERE campaign_id=? AND position=? AND status IN ('pending','failed')`,
+          );
+          for (const item of streak) again.run(now, item.campaignId, item.position);
+          holdReason ??= `${streak.length} searches in a row failed (${r.error_code ?? 'error'}), last "${r.query}"`;
+          streak = [];
+        }
       } else if (r.status === 'cancelled') {
         set.run(results > 0 ? 'done' : 'cancelled', r.attempts, results, now, ...key);
       }
     }
+    if (streak !== before) saveStreak(db, streak, now);
     // A running campaign with nothing left is finished.
     db.prepare(
       `UPDATE campaigns SET status='done', updated_at=? WHERE status='running' AND NOT EXISTS (

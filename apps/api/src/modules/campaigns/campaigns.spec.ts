@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +18,7 @@ import {
   nextItem,
   settleActive,
 } from './campaigns';
+import { CampaignsService } from './campaigns.service';
 import { CATEGORY_PRESETS } from './presets';
 
 const previousEnv = process.env;
@@ -110,6 +111,59 @@ test('a human-required answer holds everything and keeps the search', () => {
   expect(settleActive(db, 2)).toContain('human_required');
   expect(campaignDetail(db, c.id).searches).toMatchObject({ pending: 1, failed: 0 });
   expect(hold(db)).toBeNull(); // the service records it; settle only reports it
+});
+
+const fail = (id: string) =>
+  db.prepare("UPDATE jobs SET status='error', phase='error', error_code='map_unavailable' WHERE id=?").run(id);
+
+test('failures in a row hold the collector and give the searches back', () => {
+  const c = createCampaign(db, { name: 'T', locations: ['Town'], categories: ['a', 'b', 'c'] });
+  for (let i = 0; i < 3; i++) {
+    fail(submitNext().job.id);
+    expect(settleActive(db, 2, Date.now(), 4)).toBeNull();
+  }
+  expect(campaignDetail(db, c.id).searches.failed).toBe(1);
+  fail(submitNext().job.id);
+  expect(settleActive(db, 2, Date.now(), 4)).toContain('4 searches in a row failed (map_unavailable)');
+  expect(campaignDetail(db, c.id).searches).toMatchObject({ pending: 3, failed: 0 });
+  // The count starts over after the hold.
+  expect(nextItem(db)).toMatchObject({ position: 0, attempts: 0 });
+  fail(submitNext().job.id);
+  expect(settleActive(db, 2, Date.now(), 4)).toBeNull();
+});
+
+test('a search that worked ends the row of failures', () => {
+  createCampaign(db, { name: 'T', locations: ['Town'], categories: ['a', 'b', 'c'] });
+  fail(submitNext().job.id);
+  settleActive(db, 1, Date.now(), 2);
+  const { job } = submitNext();
+  db.prepare("UPDATE jobs SET status='done', phase='done', result_count=3 WHERE id=?").run(job.id);
+  settleActive(db, 1, Date.now(), 2);
+  fail(submitNext().job.id);
+  expect(settleActive(db, 1, Date.now(), 2)).toBeNull();
+});
+
+test('a hold leaves one notice for the human', () => {
+  const notices = join(state, 'notices');
+  process.env.LEADCOLLECTOR_NOTICE_DIR = notices;
+  process.env.LEADCOLLECTOR_CAMPAIGN_MAX_FAILURES = '2';
+  const campaigns = new CampaignsService(service);
+  campaigns.onModuleInit();
+  try {
+    createCampaign(db, { name: 'T', locations: ['Town'], categories: ['a', 'b', 'c'] });
+    for (let i = 0; i < 2; i++) {
+      fail(submitNext().job.id);
+      campaigns.tick();
+    }
+    campaigns.tick();
+    expect(hold(db)?.reason).toContain('2 searches in a row');
+    const files = readdirSync(notices);
+    expect(files).toHaveLength(1);
+    expect(files[0]).toMatch(/\.txt$/);
+    expect(readFileSync(join(notices, files[0]), 'utf8')).toContain('paused every campaign');
+  } finally {
+    campaigns.onModuleDestroy();
+  }
 });
 
 test('pause starts nothing new, stop cancels, resume brings stopped searches back', () => {
