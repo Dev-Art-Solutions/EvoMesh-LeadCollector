@@ -356,6 +356,27 @@ const constructGoogleMapsUrl = (baseUrl: string, params: IGoogleMapsUrlParams) =
   return url.toString();
 };
 
+/** The search request this Maps page made itself, moved to another offset.
+ * Since 2026-12 Google answers HTTP 400 to the hand-built `pb` below while it
+ * still serves the page's own request in the same session, so that one is the
+ * template whenever the page has made it. Null when it has not (or its shape
+ * is unknown), and the hand-built request is used instead. */
+export const pageGoogleMapsUrl = (search: string, offset: number): string | null => {
+  if (typeof performance === 'undefined' || !performance.getEntriesByType) return null;
+  const plain = (value: string | null) => (value || '').replace(/[/\s]+/g, ' ').trim().toLowerCase();
+  // The last match: it carries the viewport the user has moved the map to.
+  for (const { name } of performance.getEntriesByType('resource').reverse()) {
+    if (!/\/search\?(?:.*&)?tbm=map(?:&|$)/.test(name)) continue;
+    const url = new URL(name);
+    const pb = url.searchParams.get('pb') || '';
+    const paging = /!7i\d+(?:!8i\d+)?!10b1/;
+    if (plain(url.searchParams.get('q')) !== plain(search) || !paging.test(pb)) continue;
+    url.searchParams.set('pb', pb.replace(paging, `!7i20!8i${offset}!10b1`));
+    return url.toString();
+  }
+  return null;
+};
+
 /** The place records of a /search?tbm=map response. Google has served three
  * shapes: `{"d": "<json>"}`; the same with an XSSI `)]}'` prefix inside `d`
  * (2026-11, which made every collection fail with map_unavailable); and, to
@@ -403,7 +424,7 @@ export const fetchGoogleMapsResults = async (query: {
     const lan = language;
     const offset = take * (page - 1);
 
-    const url = constructGoogleMapsUrl(GOOGLE_BASE_URL, {
+    const url = pageGoogleMapsUrl(search, offset) ?? constructGoogleMapsUrl(GOOGLE_BASE_URL, {
       lan,
       alt,
       lat,

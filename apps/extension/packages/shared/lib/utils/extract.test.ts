@@ -70,3 +70,19 @@ test('reads a d payload that carries its own XSSI prefix', async () => {
   const result = await fetchGoogleMapsResults(query, new AbortController().signal);
   expect(result.data.map(row => row.title)).toEqual(['Prefixed']);
 });
+
+test('pages through the request the map made itself', async () => {
+  // Since 2026-12 Google answers 400 to the hand-built request only.
+  const own = (q: string, pb: string) => ({
+    name: `https://www.google.com/search?tbm=map&hl=en&q=${encodeURIComponent(q)}&pb=${encodeURIComponent(pb)}`,
+  });
+  vi.stubGlobal('performance', { getEntriesByType: () => [
+    { name: 'https://www.google.com/maps/vt?pb=1' },
+    own('Fixture', '!1sFixture!7i20!10b1!12m55!7i99'),
+    own('Another search', '!1sAnother!7i20!10b1'),
+  ] });
+  const fetch = vi.fn(async (_url: string) => new Response(`)]}'\n${JSON.stringify([null])}`));
+  vi.stubGlobal('fetch', fetch);
+  await fetchGoogleMapsResults(query, new AbortController().signal);
+  expect(new URL(fetch.mock.calls[0][0]).searchParams.get('pb')).toBe('!1sFixture!7i20!8i20!10b1!12m55!7i99');
+});
